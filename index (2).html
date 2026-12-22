@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>K1 Object Gazer</title>
+<style>
+:root{color-scheme:dark;--bg:#080d18;--panel:#111b2c;--cyan:#55e5ff;--muted:#a5b4c8}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;padding:16px;background:radial-gradient(circle at 50% -10%,#19354d,#080d18 58%);color:#eff8ff;font-family:Arial,sans-serif}
+main{max-width:850px;margin:auto}
+header{text-align:center;padding:12px 0 18px}
+.tag{font-size:11px;letter-spacing:3px;color:var(--cyan);font-weight:700}
+h1{font-size:clamp(30px,7vw,46px);margin:9px 0}
+.sub{color:var(--muted);font-size:14px}
+.panel{background:#111b2ceF;border:1px solid #293d55;border-radius:18px;padding:14px;box-shadow:0 12px 35px #0005}
+.stage{position:relative;width:100%;aspect-ratio:4/3;background:#030711;border-radius:13px;overflow:hidden}
+video,canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+video{transform:none}
+canvas{pointer-events:none}
+.controls{display:flex;gap:9px;flex-wrap:wrap;margin-top:12px}
+button{border:0;border-radius:11px;padding:12px 16px;font-weight:700;font-size:14px;cursor:pointer}
+.primary{background:var(--cyan);color:#06121b}
+.secondary{background:#26384f;color:#f0f7ff}
+button:disabled{opacity:.5;cursor:not-allowed}
+.status{font-size:13px;color:var(--muted);margin:11px 0 0}
+.status b{color:var(--cyan)}
+.result{margin-top:14px;background:#091321;border:1px solid #293d55;border-radius:13px;padding:15px}
+.label{font-size:11px;color:var(--muted);letter-spacing:1.5px}
+.object{font-size:clamp(26px,6vw,38px);font-weight:800;color:var(--cyan);margin-top:5px;text-transform:capitalize;overflow-wrap:anywhere}
+.conf{font-size:13px;color:var(--muted);margin-top:5px}
+.bar{height:6px;background:#26384f;border-radius:8px;overflow:hidden;margin-top:11px}
+.bar span{display:block;height:100%;width:0;background:linear-gradient(90deg,#39b9ff,#68f0cf)}
+.note{font-size:12px;line-height:1.5;color:var(--muted);margin:13px 2px 2px}
+#all{margin-top:12px;font-size:13px;color:#d9e8f7;line-height:1.7}
+body:fullscreen{padding:8px;background:#050a13}
+body:fullscreen main{max-width:none}
+body:fullscreen .stage{height:calc(100vh - 190px);aspect-ratio:auto}
+@media(max-width:600px){body{padding:10px}.panel{padding:10px}.stage{aspect-ratio:4/3}}
+</style>
+</head>
+<body>
+<main>
+<header>
+ <div class="tag">K1 LABS · COMPUTER VISION</div>
+ <h1>OBJECT <span style="color:#55e5ff">GAZER</span></h1>
+ <div class="sub">Live object recognition</div>
+</header>
+<section class="panel">
+ <div class="stage" id="stage">
+  <video id="video" autoplay muted playsinline></video>
+  <canvas id="overlay"></canvas>
+ </div>
+ <div class="controls">
+  <button class="primary" id="start">▶ Start camera</button>
+  <button class="secondary" id="stop" disabled>■ Stop</button>
+  <button class="secondary" id="fullscreen">⛶ Full screen</button>
+ </div>
+ <div class="status" id="status">Status: <b>Camera is off</b></div>
+ <div class="result">
+  <div class="label">DETECTED OBJECT</div>
+  <div class="object" id="object">Waiting…</div>
+  <div class="conf" id="confidence">Start the camera and show an object.</div>
+  <div class="bar"><span id="bar"></span></div>
+  <div id="all"></div>
+ </div>
+ <p class="note">Keep the object clearly visible and use good lighting. The camera image and labels are not mirrored. Recognition covers common object categories; it cannot name every object, such as a specific door or an unknown item.</p>
+</section>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script>
+const video=document.getElementById('video');
+const canvas=document.getElementById('overlay');
+const ctx=canvas.getContext('2d');
+const startBtn=document.getElementById('start');
+const stopBtn=document.getElementById('stop');
+const fullBtn=document.getElementById('fullscreen');
+const statusEl=document.getElementById('status');
+const objectEl=document.getElementById('object');
+const confidenceEl=document.getElementById('confidence');
+const bar=document.getElementById('bar');
+const allEl=document.getElementById('all');
+let stream=null,model=null,running=false,busy=false,latest=[],timer=null;
+
+function setStatus(s){statusEl.innerHTML='Status: <b>'+s+'</b>'}
+function fitCanvas(){
+ if(video.videoWidth && video.videoHeight){
+  canvas.width=video.videoWidth;
+  canvas.height=video.videoHeight;
+ }
+}
+function draw(){
+ if(!running || !video.videoWidth)return;
+ fitCanvas();
+ ctx.clearRect(0,0,canvas.width,canvas.height);
+ const scale=Math.max(2,canvas.width/500);
+ latest.forEach(p=>{
+  const [x,y,w,h]=p.bbox;
+  const pct=Math.round(p.score*100);
+  const name=p.class+' '+pct+'%';
+  ctx.lineWidth=scale;
+  ctx.strokeStyle='#55e5ff';
+  ctx.strokeRect(x,y,w,h);
+  ctx.font=`bold ${Math.max(15,canvas.width/42)}px Arial`;
+  const th=Math.max(25,canvas.width/28);
+  const tw=ctx.measureText(name).width+14;
+  const labelY=Math.max(0,y-th);
+  ctx.fillStyle='#55e5ff';
+  ctx.fillRect(x,labelY,tw,th);
+  ctx.fillStyle='#06121b';
+  ctx.fillText(name,x+7,labelY+th*.72);
+ });
+}
+function showPredictions(preds){
+ const valid=preds.filter(p=>p.score>=0.35).sort((a,b)=>b.score-a.score).slice(0,5);
+ latest=valid;
+ if(!valid.length){
+  objectEl.textContent='Looking…';
+  confidenceEl.textContent='Move the object into view or improve lighting.';
+  bar.style.width='0%';allEl.textContent='';
+  return;
+ }
+ const p=valid[0],pct=Math.round(p.score*100);
+ objectEl.textContent=p.class;
+ confidenceEl.textContent=pct+'% model confidence';
+ bar.style.width=pct+'%';
+ allEl.textContent=valid.length>1?'Also detected: '+valid.slice(1).map(x=>x.class).join(', '):'';
+}
+async function detectLoop(){
+ if(!running)return;
+ if(!busy && model && video.readyState>=2){
+  busy=true;
+  try{const preds=await model.detect(video,10,0.35);showPredictions(preds);draw()}
+  catch(e){console.error(e);setStatus('Detection error')}
+  finally{busy=false}
+ }
+ if(running)timer=setTimeout(detectLoop,180);
+}
+async function start(){
+ startBtn.disabled=true;
+ setStatus('Loading recognition model…');
+ try{
+  if(!navigator.mediaDevices?.getUserMedia)throw new Error('Open this page using an HTTPS website in Chrome.');
+  if(!model){
+   model=await cocoSsd.load({base:'mobilenet_v2'});
+  }
+  stream=await navigator.mediaDevices.getUserMedia({
+   audio:false,
+   video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}}
+  });
+  video.srcObject=stream;
+  await video.play();
+  fitCanvas();
+  running=true;
+  stopBtn.disabled=false;
+  startBtn.textContent='● Camera running';
+  setStatus('Camera on · Recognising objects');
+  detectLoop();
+ }catch(e){
+  console.error(e);
+  if(stream)stream.getTracks().forEach(t=>t.stop());
+  stream=null;
+  setStatus('Could not start');
+  objectEl.textContent='Camera unavailable';
+  confidenceEl.textContent=e.name==='NotAllowedError'?'Camera permission was denied. Allow camera access for this website in Chrome.':e.message;
+  startBtn.disabled=false;
+ }
+}
+function stop(){
+ running=false;
+ if(timer)clearTimeout(timer);
+ if(stream)stream.getTracks().forEach(t=>t.stop());
+ stream=null;video.srcObject=null;latest=[];
+ ctx.clearRect(0,0,canvas.width,canvas.height);
+ startBtn.disabled=false;startBtn.textContent='▶ Start camera';
+ stopBtn.disabled=true;setStatus('Camera is off');
+ objectEl.textContent='Waiting…';confidenceEl.textContent='Start the camera and show an object.';
+ bar.style.width='0%';allEl.textContent='';
+}
+async function fullscreen(){
+ try{
+  if(!document.fullscreenElement)await document.documentElement.requestFullscreen();
+  else await document.exitFullscreen();
+  fullBtn.textContent=document.fullscreenElement?'⛶ Exit full screen':'⛶ Full screen';
+ }catch(e){setStatus('Full screen is not supported by this browser')}
+}
+startBtn.addEventListener('click',start);
+stopBtn.addEventListener('click',stop);
+fullBtn.addEventListener('click',fullscreen);
+document.addEventListener('fullscreenchange',()=>{fullBtn.textContent=document.fullscreenElement?'⛶ Exit full screen':'⛶ Full screen'});
+window.addEventListener('pagehide',stop);
+</script>
+</body>
+</html>
