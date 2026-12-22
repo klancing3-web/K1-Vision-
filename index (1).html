@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Object Gazer — AI Vision</title>
+<style>
+:root{color-scheme:dark;--bg:#080d18;--panel:#111a2b;--cyan:#54e5ff;--muted:#9aabc2}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 50% -10%,#19334b 0,#080d18 55%);color:#eef7ff;font-family:Arial,sans-serif;min-height:100vh;padding:22px}
+main{max-width:1000px;margin:auto}.top{text-align:center;margin:12px 0 22px}.tag{color:var(--cyan);letter-spacing:3px;font-size:11px;font-weight:bold}.top h1{font-size:clamp(30px,6vw,48px);margin:9px 0}.top p{color:var(--muted);margin:0}
+.layout{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(240px,.8fr);gap:16px}.panel{background:#101a2bdc;border:1px solid #263b54;border-radius:18px;padding:15px;box-shadow:0 12px 40px #0005}
+.stage{position:relative;width:100%;aspect-ratio:4/3;background:#050912;border-radius:13px;overflow:hidden}.stage video,.stage canvas{position:absolute;width:100%;height:100%;object-fit:cover;left:0;top:0}video{transform:scaleX(-1)}canvas{pointer-events:none}
+.controls{display:flex;gap:10px;flex-wrap:wrap;margin-top:13px}.btn{border:0;border-radius:10px;padding:12px 17px;font-weight:bold;cursor:pointer;background:var(--cyan);color:#07111c}.btn.secondary{background:#26384f;color:#e8f5ff}.btn:disabled{opacity:.45;cursor:not-allowed}
+.status{font-size:13px;color:var(--muted);margin-top:10px}.status b{color:var(--cyan)}h2{font-size:16px;margin:2px 0 14px}.result{background:#0a1220;border:1px solid #263b54;border-radius:12px;padding:15px;margin-bottom:10px}.big{font-size:27px;font-weight:bold;color:var(--cyan);overflow-wrap:anywhere}.small{font-size:12px;color:var(--muted);margin-top:5px}.meter{height:6px;background:#26384f;border-radius:8px;margin-top:10px;overflow:hidden}.meter span{display:block;height:100%;background:linear-gradient(90deg,#39b9ff,#67f5d0);width:0}
+.item{display:flex;justify-content:space-between;gap:8px;padding:9px 0;border-bottom:1px solid #263449;font-size:13px}.item:last-child{border:0}.hint{font-size:12px;color:var(--muted);line-height:1.55;margin-top:14px}
+@media(max-width:700px){body{padding:12px}.layout{grid-template-columns:1fr}.panel{padding:12px}}
+</style>
+</head>
+<body>
+<main>
+ <header class="top"><div class="tag">K1 LABS · COMPUTER VISION</div><h1>OBJECT <span style="color:#54e5ff">GAZER</span></h1><p>Live object recognition + hand tracking</p></header>
+ <div class="layout">
+  <section class="panel">
+   <div class="stage"><video id="video" autoplay muted playsinline></video><canvas id="overlay"></canvas></div>
+   <div class="controls"><button class="btn" id="start">▶ Start camera</button><button class="btn secondary" id="stop" disabled>■ Stop</button></div>
+   <div class="status" id="status">Status: <b>Camera is off</b></div>
+   <p class="hint">Point the camera at one object at a time and keep it clearly visible. Detection works best in good lighting. Your camera feed is processed in this browser.</p>
+  </section>
+  <aside class="panel">
+   <h2>WHAT I CAN SEE</h2>
+   <div class="result"><div class="small">MAIN OBJECT</div><div class="big" id="mainObject">Waiting…</div><div class="small" id="confidence">Start the camera to begin</div><div class="meter"><span id="meter"></span></div></div>
+   <div class="result"><div class="small">HAND TRACKING</div><div class="big" id="handState">Not active</div><div class="small" id="handInfo">Your hand landmarks will appear on the camera.</div></div>
+   <h2 style="margin-top:18px">OTHER OBJECTS</h2><div id="objects"><div class="small">No detections yet.</div></div>
+   <p class="hint">Object labels come from a general-purpose model. It may not recognize every item or identify exact brands.</p>
+  </aside>
+ </div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js"></script>
+<script>
+const video=document.getElementById('video'),canvas=document.getElementById('overlay'),ctx=canvas.getContext('2d');
+const startBtn=document.getElementById('start'),stopBtn=document.getElementById('stop');
+const statusEl=document.getElementById('status'),mainObject=document.getElementById('mainObject');
+const confidence=document.getElementById('confidence'),meter=document.getElementById('meter');
+const handState=document.getElementById('handState'),handInfo=document.getElementById('handInfo'),objectsEl=document.getElementById('objects');
+let stream=null,detector=null,hands=null,running=false,raf=0,lastDetect=0,lastPredictions=[],handResults=null;
+function status(s){statusEl.innerHTML='Status: <b>'+s+'</b>'}
+function resize(){if(video.videoWidth){canvas.width=video.videoWidth;canvas.height=video.videoHeight}}
+function draw(){
+ if(!running)return;
+ if(video.readyState>=2){
+  resize();ctx.clearRect(0,0,canvas.width,canvas.height);
+  // Mirror overlay to match the mirrored preview.
+  ctx.save();ctx.translate(canvas.width,0);ctx.scale(-1,1);
+  lastPredictions.forEach(p=>{
+   const [x,y,w,h]=p.bbox;ctx.strokeStyle='#54e5ff';ctx.lineWidth=Math.max(2,canvas.width/320);ctx.strokeRect(x,y,w,h);
+   const label=p.class+' '+Math.round(p.score*100)+'%';ctx.font=`bold ${Math.max(14,canvas.width/48)}px Arial`;
+   const tw=ctx.measureText(label).width;ctx.fillStyle='#54e5ff';ctx.fillRect(x,y-27,tw+12,25);ctx.fillStyle='#07111c';ctx.fillText(label,x+6,y-9);
+  });
+  if(handResults?.multiHandLandmarks){
+   handResults.multiHandLandmarks.forEach(points=>{
+    const links=[[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+    ctx.strokeStyle='#7cffb2';ctx.lineWidth=Math.max(2,canvas.width/400);
+    links.forEach(([a,b])=>{ctx.beginPath();ctx.moveTo(points[a].x*canvas.width,points[a].y*canvas.height);ctx.lineTo(points[b].x*canvas.width,points[b].y*canvas.height);ctx.stroke()});
+    points.forEach(pt=>{ctx.beginPath();ctx.arc(pt.x*canvas.width,pt.y*canvas.height,Math.max(3,canvas.width/180),0,Math.PI*2);ctx.fillStyle='#fff';ctx.fill()});
+   });
+  }
+  ctx.restore();
+ }
+ raf=requestAnimationFrame(draw);
+}
+async function loop(now){
+ if(!running)return;
+ if(video.readyState>=2 && detector && now-lastDetect>450){
+  lastDetect=now;
+  try{
+   lastPredictions=await detector.detect(video);
+   const sorted=[...lastPredictions].sort((a,b)=>b.score-a.score);
+   if(sorted.length){const p=sorted[0];mainObject.textContent=p.class;confidence.textContent=Math.round(p.score*100)+'% confidence';meter.style.width=(p.score*100)+'%';
+    objectsEl.innerHTML=sorted.slice(0,6).map(p=>`<div class="item"><span>${p.class}</span><b>${Math.round(p.score*100)}%</b></div>`).join('');
+   }else{mainObject.textContent='Nothing detected';confidence.textContent='Try moving an object into view';meter.style.width='0%';objectsEl.innerHTML='<div class="small">No objects detected.</div>'}
+  }catch(e){console.warn(e)}
+ }
+ if(hands && video.readyState>=2){try{await hands.send({image:video})}catch(e){console.warn(e)}}
+ if(running)requestAnimationFrame(loop);
+}
+async function start(){
+ startBtn.disabled=true;status('Loading AI models…');
+ try{
+  if(!navigator.mediaDevices?.getUserMedia)throw new Error('Camera access needs HTTPS or localhost. Open this page in Chrome.');
+  detector=detector||await cocoSsd.load({base:'lite_mobilenet_v2'});
+  if(!hands){
+   hands=new Hands({locateFile:f=>`https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${f}`});
+   hands.setOptions({maxNumHands:2,modelComplexity:0,minDetectionConfidence:.55,minTrackingConfidence:.5});
+   hands.onResults(r=>{handResults=r;const n=r.multiHandLandmarks?.length||0;handState.textContent=n?`${n} hand${n>1?'s':''} detected`:'No hand detected';handInfo.textContent=n?'Hand landmarks are being tracked live.':'Place your hand clearly in front of the camera.'});
+  }
+  stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'},audio:false});
+  video.srcObject=stream;await video.play();resize();running=true;stopBtn.disabled=false;startBtn.textContent='● Camera running';status('Camera on · AI detecting');draw();requestAnimationFrame(loop);
+ }catch(e){status('Could not start');mainObject.textContent='Camera unavailable';confidence.textContent=e.message;startBtn.disabled=false}
+}
+function stop(){
+ running=false;cancelAnimationFrame(raf);if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;video.srcObject=null;
+ lastPredictions=[];handResults=null;ctx.clearRect(0,0,canvas.width,canvas.height);
+ startBtn.disabled=false;startBtn.textContent='▶ Start camera';stopBtn.disabled=true;status('Camera is off');
+ mainObject.textContent='Waiting…';confidence.textContent='Start the camera to begin';meter.style.width='0%';handState.textContent='Not active';handInfo.textContent='Your hand landmarks will appear on the camera.';objectsEl.innerHTML='<div class="small">No detections yet.</div>';
+}
+startBtn.addEventListener('click',start);stopBtn.addEventListener('click',stop);
+window.addEventListener('beforeunload',stop);
+</script>
+</body></html>
