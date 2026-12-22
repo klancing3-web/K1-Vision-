@@ -51,6 +51,12 @@ body:fullscreen .stage{height:calc(100vh - 190px);aspect-ratio:auto}
   <video id="video" autoplay muted playsinline></video>
   <canvas id="overlay"></canvas>
  </div>
+ <div class="result" style="margin-bottom:12px">
+  <div class="label">API NINJAS OBJECT DETECTION</div>
+  <input id="apiKey" type="password" autocomplete="off" placeholder="Paste your rotated API Ninjas key"
+   style="width:100%;margin-top:9px;padding:13px;border-radius:10px;border:1px solid #38516c;background:#07111e;color:#eff8ff;font-size:14px">
+  <div class="conf">Key stays in this page's memory only; it is not written into index.html or browser storage.</div>
+ </div>
  <div class="controls">
   <button class="primary" id="start">▶ Start camera</button>
   <button class="secondary" id="stop" disabled>■ Stop</button>
@@ -64,12 +70,12 @@ body:fullscreen .stage{height:calc(100vh - 190px);aspect-ratio:auto}
   <div class="bar"><span id="bar"></span></div>
   <div id="all"></div>
  </div>
- <p class="note">Keep the object clearly visible and use good lighting. The camera image and labels are not mirrored. Recognition covers common object categories; it cannot name every object, such as a specific door or an unknown item.</p>
+ <p class="note">Object detection uses API Ninjas and sends a small camera snapshot about every 1.8 seconds. Hand tracking runs locally in your browser. Keep objects visible and use good lighting. The API has its own model limits and cannot identify every object in the world.</p>
 </section>
 </main>
-<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
-<script>
+<script type="module">
+import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
 const video=document.getElementById('video');
 const canvas=document.getElementById('overlay');
 const ctx=canvas.getContext('2d');
@@ -81,7 +87,8 @@ const objectEl=document.getElementById('object');
 const confidenceEl=document.getElementById('confidence');
 const bar=document.getElementById('bar');
 const allEl=document.getElementById('all');
-let stream=null,model=null,running=false,busy=false,latest=[],timer=null;
+
+let stream=null,handModel=null,running=false,busy=false,latestObjects=[],latestHands=[],timer=null,lastVideoTime=-1,lastApiCall=0,apiBusy=false,apiKey='',lastShotWidth=640,lastShotHeight=480;
 
 function setStatus(s){statusEl.innerHTML='Status: <b>'+s+'</b>'}
 function fitCanvas(){
@@ -95,98 +102,184 @@ function draw(){
  fitCanvas();
  ctx.clearRect(0,0,canvas.width,canvas.height);
  const scale=Math.max(2,canvas.width/500);
- latest.forEach(p=>{
+ // Object detection boxes
+ latestObjects.forEach(p=>{
   const [x,y,w,h]=p.bbox;
   const pct=Math.round(p.score*100);
   const name=p.class+' '+pct+'%';
-  ctx.lineWidth=scale;
-  ctx.strokeStyle='#55e5ff';
-  ctx.strokeRect(x,y,w,h);
+  ctx.lineWidth=scale;ctx.strokeStyle='#55e5ff';ctx.strokeRect(x,y,w,h);
   ctx.font=`bold ${Math.max(15,canvas.width/42)}px Arial`;
-  const th=Math.max(25,canvas.width/28);
-  const tw=ctx.measureText(name).width+14;
+  const th=Math.max(25,canvas.width/28),tw=ctx.measureText(name).width+14;
   const labelY=Math.max(0,y-th);
-  ctx.fillStyle='#55e5ff';
-  ctx.fillRect(x,labelY,tw,th);
-  ctx.fillStyle='#06121b';
-  ctx.fillText(name,x+7,labelY+th*.72);
+  ctx.fillStyle='#55e5ff';ctx.fillRect(x,labelY,tw,th);
+  ctx.fillStyle='#06121b';ctx.fillText(name,x+7,labelY+th*.72);
+ });
+ // Hand landmark skeleton and hand detection box.
+ latestHands.forEach(hand=>{
+  const x=hand.x*canvas.width,y=hand.y*canvas.height,w=hand.w*canvas.width,h=hand.h*canvas.height;
+  // Hand landmark skeleton: palm and finger-bone guide lines.
+  const pts=hand.points;
+  const links=[[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],
+   [0,9],[9,10],[10,11],[11,12],[0,13],[13,14],[14,15],[15,16],
+   [0,17],[17,18],[18,19],[19,20],[5,9],[9,13],[13,17]];
+  ctx.lineWidth=Math.max(2.5,scale*1.4);ctx.strokeStyle='#78ffb2';
+  links.forEach(([a,b])=>{
+   ctx.beginPath();ctx.moveTo(pts[a].x*canvas.width,pts[a].y*canvas.height);
+   ctx.lineTo(pts[b].x*canvas.width,pts[b].y*canvas.height);ctx.stroke();
+  });
+  pts.forEach(pt=>{
+   ctx.beginPath();ctx.arc(pt.x*canvas.width,pt.y*canvas.height,Math.max(3.5,scale*2.2),0,Math.PI*2);
+   ctx.fillStyle='#eafff2';ctx.fill();ctx.strokeStyle='#24d98a';ctx.lineWidth=1.5;ctx.stroke();
+  });
+  ctx.lineWidth=scale*1.4;ctx.strokeStyle='#78ffb2';ctx.strokeRect(x,y,w,h);
+  const name='HAND';
+  ctx.font=`bold ${Math.max(16,canvas.width/40)}px Arial`;
+  const th=Math.max(26,canvas.width/27),tw=ctx.measureText(name).width+16;
+  const labelY=Math.max(0,y-th);
+  ctx.fillStyle='#78ffb2';ctx.fillRect(x,labelY,tw,th);
+  ctx.fillStyle='#06121b';ctx.fillText(name,x+8,labelY+th*.72);
  });
 }
-function showPredictions(preds){
- const valid=preds.filter(p=>p.score>=0.35).sort((a,b)=>b.score-a.score).slice(0,5);
- latest=valid;
- if(!valid.length){
+function handBoxes(result){
+ const sets=result?.landmarks||[];
+ return sets.map(points=>{
+  const xs=points.map(p=>p.x),ys=points.map(p=>p.y);
+  const minX=Math.max(0,Math.min(...xs)),maxX=Math.min(1,Math.max(...xs));
+  const minY=Math.max(0,Math.min(...ys)),maxY=Math.min(1,Math.max(...ys));
+  const pad=.025;
+  return {x:Math.max(0,minX-pad),y:Math.max(0,minY-pad),
+    w:Math.min(1, maxX+pad)-Math.max(0,minX-pad),
+    h:Math.min(1, maxY+pad)-Math.max(0,minY-pad),points};
+ });
+}
+function updateLabels(){
+ const combined=[];
+ latestObjects.forEach(p=>combined.push({name:p.class,score:p.score,kind:'object'}));
+ latestHands.forEach(()=>combined.push({name:'Hand',score:0.99,kind:'hand'}));
+ if(!combined.length){
   objectEl.textContent='Looking…';
-  confidenceEl.textContent='Move the object into view or improve lighting.';
-  bar.style.width='0%';allEl.textContent='';
-  return;
+  confidenceEl.textContent='Show an object or your hand clearly to the camera.';
+  bar.style.width='0%';allEl.textContent='';return;
  }
- const p=valid[0],pct=Math.round(p.score*100);
- objectEl.textContent=p.class;
- confidenceEl.textContent=pct+'% model confidence';
- bar.style.width=pct+'%';
- allEl.textContent=valid.length>1?'Also detected: '+valid.slice(1).map(x=>x.class).join(', '):'';
+ const top=combined.find(x=>x.kind==='hand')||combined[0];
+ objectEl.textContent=top.name;
+ confidenceEl.textContent=top.kind==='hand'?'Hand detected':Math.round(top.score*100)+'% model confidence';
+ bar.style.width=(top.kind==='hand'?100:top.score*100)+'%';
+ const extras=combined.filter(x=>x!==top).map(x=>x.name);
+ allEl.textContent=extras.length?'Also detected: '+extras.join(', '):'';
+}
+function parseApiObjects(data){
+ if(!Array.isArray(data))throw new Error('Unexpected API response format.');
+ return data.map(item=>{
+  const bb=item.bounding_box||item.bbox||item;
+  let x=Number(bb.x??bb.x1??0), y=Number(bb.y??bb.y1??0);
+  let w=Number(bb.width??(Number(bb.x2)-x)??0), h=Number(bb.height??(Number(bb.y2)-y)??0);
+  // Some API responses use normalized 0..1 coordinates; others use image pixels.
+  if(Math.max(Math.abs(x),Math.abs(y),Math.abs(w),Math.abs(h))<=1.01){
+   x*=canvas.width;y*=canvas.height;w*=canvas.width;h*=canvas.height;
+  } else {
+   const sx=canvas.width/lastShotWidth, sy=canvas.height/lastShotHeight;
+   x*=sx;y*=sy;w*=sx;h*=sy;
+  }
+  const raw=Number(item.confidence??item.score??0);
+  const score=raw>1?raw/100:raw;
+  return {class:String(item.label||item.class||'object'),score,
+    bbox:[x,y,w,h]};
+ }).filter(o=>o.score>=0.25);
+}
+async function callApiNinjas(){
+ if(!apiKey || apiBusy || !running || video.readyState<2)return;
+ apiBusy=true;
+ try{
+  const snap=document.createElement('canvas');
+  const maxW=640,ratio=Math.min(1,maxW/video.videoWidth,480/video.videoHeight);
+  snap.width=Math.round(video.videoWidth*ratio);snap.height=Math.round(video.videoHeight*ratio);
+  lastShotWidth=snap.width;lastShotHeight=snap.height;
+  const sc=snap.getContext('2d');
+  sc.drawImage(video,0,0,snap.width,snap.height);
+  const blob=await new Promise(resolve=>snap.toBlob(resolve,'image/jpeg',0.78));
+  if(!blob)throw new Error('Could not capture camera frame.');
+  const form=new FormData();form.append('image',blob,'camera.jpg');
+  const response=await fetch('https://api.api-ninjas.com/v1/objectdetection',{
+   method:'POST',headers:{'X-Api-Key':apiKey,'Accept':'application/json'},body:form
+  });
+  if(!response.ok){
+   const message=await response.text();
+   throw new Error(response.status===401||response.status===403?'API key rejected. Check your API Ninjas key.':`API Ninjas error ${response.status}: ${message.slice(0,140)}`);
+  }
+  const data=await response.json();
+  latestObjects=parseApiObjects(data).sort((a,b)=>b.score-a.score).slice(0,8);
+  updateLabels();draw();
+  setStatus('Camera on · API Ninjas + hand tracking');
+ }catch(e){
+  console.error(e);
+  confidenceEl.textContent=e.message.includes('Failed to fetch')
+   ?'API connection blocked by browser/network. Try again or use a small private backend proxy.'
+   :e.message;
+  setStatus('Object API issue');
+ }finally{apiBusy=false}
 }
 async function detectLoop(){
  if(!running)return;
- if(!busy && model && video.readyState>=2){
+ if(!busy && video.readyState>=2 && video.currentTime!==lastVideoTime){
   busy=true;
-  try{const preds=await model.detect(video,10,0.35);showPredictions(preds);draw()}
-  catch(e){console.error(e);setStatus('Detection error')}
+  try{
+   lastVideoTime=video.currentTime;
+   const hands=handModel.detectForVideo(video,performance.now());
+   latestHands=handBoxes(hands);
+   updateLabels();draw();
+  }catch(e){console.error(e);setStatus('Hand tracking error')}
   finally{busy=false}
  }
- if(running)timer=setTimeout(detectLoop,180);
+ const now=Date.now();
+ if(apiKey && running && now-lastApiCall>1800 && !apiBusy){
+  lastApiCall=now;
+  callApiNinjas();
+ }
+ if(running)timer=setTimeout(detectLoop,100);
 }
 async function start(){
- startBtn.disabled=true;
- setStatus('Loading recognition model…');
+ startBtn.disabled=true;setStatus('Loading hand tracking…');
  try{
+  apiKey=document.getElementById('apiKey').value.trim();
+  if(!apiKey)throw new Error('Paste your API Ninjas key above before starting.');
   if(!navigator.mediaDevices?.getUserMedia)throw new Error('Open this page using an HTTPS website in Chrome.');
-  if(!model){
-   model=await cocoSsd.load({base:'mobilenet_v2'});
+  if(!handModel){
+   const vision=await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+   handModel=await HandLandmarker.createFromOptions(vision,{
+    baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',delegate:'GPU'},
+    runningMode:'VIDEO',numHands:2,minHandDetectionConfidence:.55,
+    minHandPresenceConfidence:.5,minTrackingConfidence:.5
+   });
   }
-  stream=await navigator.mediaDevices.getUserMedia({
-   audio:false,
-   video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}}
-  });
-  video.srcObject=stream;
-  await video.play();
-  fitCanvas();
-  running=true;
-  stopBtn.disabled=false;
-  startBtn.textContent='● Camera running';
-  setStatus('Camera on · Recognising objects');
-  detectLoop();
+  stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}}});
+  video.srcObject=stream;await video.play();fitCanvas();
+  running=true;stopBtn.disabled=false;startBtn.textContent='● Camera running';
+  setStatus('Camera on · API Ninjas + hand tracking');lastApiCall=0;detectLoop();
  }catch(e){
-  console.error(e);
-  if(stream)stream.getTracks().forEach(t=>t.stop());
-  stream=null;
-  setStatus('Could not start');
-  objectEl.textContent='Camera unavailable';
-  confidenceEl.textContent=e.name==='NotAllowedError'?'Camera permission was denied. Allow camera access for this website in Chrome.':e.message;
+  console.error(e);if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;
+  setStatus('Could not start');objectEl.textContent='Camera unavailable';
+  confidenceEl.textContent=e.name==='NotAllowedError'?'Camera permission was denied. Allow camera access for this website.':e.message;
   startBtn.disabled=false;
  }
 }
 function stop(){
- running=false;
- if(timer)clearTimeout(timer);
+ running=false;if(timer)clearTimeout(timer);
  if(stream)stream.getTracks().forEach(t=>t.stop());
- stream=null;video.srcObject=null;latest=[];
+ stream=null;video.srcObject=null;latestObjects=[];latestHands=[];
  ctx.clearRect(0,0,canvas.width,canvas.height);
- startBtn.disabled=false;startBtn.textContent='▶ Start camera';
- stopBtn.disabled=true;setStatus('Camera is off');
- objectEl.textContent='Waiting…';confidenceEl.textContent='Start the camera and show an object.';
+ startBtn.disabled=false;startBtn.textContent='▶ Start camera';stopBtn.disabled=true;
+ setStatus('Camera is off');objectEl.textContent='Waiting…';
+ confidenceEl.textContent='Start the camera and show an object.';
  bar.style.width='0%';allEl.textContent='';
 }
 async function fullscreen(){
  try{
   if(!document.fullscreenElement)await document.documentElement.requestFullscreen();
   else await document.exitFullscreen();
-  fullBtn.textContent=document.fullscreenElement?'⛶ Exit full screen':'⛶ Full screen';
  }catch(e){setStatus('Full screen is not supported by this browser')}
 }
-startBtn.addEventListener('click',start);
-stopBtn.addEventListener('click',stop);
+startBtn.addEventListener('click',start);stopBtn.addEventListener('click',stop);
 fullBtn.addEventListener('click',fullscreen);
 document.addEventListener('fullscreenchange',()=>{fullBtn.textContent=document.fullscreenElement?'⛶ Exit full screen':'⛶ Full screen'});
 window.addEventListener('pagehide',stop);
