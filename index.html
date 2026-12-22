@@ -42,7 +42,7 @@ body:fullscreen .stage{height:calc(100vh - 190px);aspect-ratio:auto}
 <body>
 <main>
 <header>
- <div class="tag">K1 LABS · COMPUTER VISION</div>
+ <div class="tag">K1 LABS · COMPUTER VISION · V6</div>
  <h1>OBJECT <span style="color:#55e5ff">GAZER</span></h1>
  <div class="sub">Live object recognition</div>
 </header>
@@ -55,7 +55,8 @@ body:fullscreen .stage{height:calc(100vh - 190px);aspect-ratio:auto}
   <div class="label">API NINJAS OBJECT DETECTION</div>
   <input id="apiKey" type="password" autocomplete="off" placeholder="Paste your rotated API Ninjas key"
    style="width:100%;margin-top:9px;padding:13px;border-radius:10px;border:1px solid #38516c;background:#07111e;color:#eff8ff;font-size:14px">
-  <div class="conf">Key stays in this page's memory only; it is not written into index.html or browser storage.</div>
+  <div class="conf">Paste a rotated API Ninjas key. It stays in page memory and is not saved in this file.</div>
+  <div class="conf" id="apiStatus">Object API: waiting for key</div>
  </div>
  <div class="controls">
   <button class="primary" id="start">▶ Start camera</button>
@@ -70,7 +71,7 @@ body:fullscreen .stage{height:calc(100vh - 190px);aspect-ratio:auto}
   <div class="bar"><span id="bar"></span></div>
   <div id="all"></div>
  </div>
- <p class="note">Object detection uses API Ninjas and sends a small camera snapshot about every 1.8 seconds. Hand tracking runs locally in your browser. Keep objects visible and use good lighting. The API has its own model limits and cannot identify every object in the world.</p>
+ <p class="note">V6: API Ninjas checks camera snapshots about every 1.8 seconds; hand skeleton tracking runs locally. API Ninjas can detect many common objects, but no detector recognises every item. The API requires a JPEG/PNG image under 2000 × 2000 pixels.</p>
 </section>
 </main>
 <script type="module">
@@ -169,23 +170,21 @@ function updateLabels(){
  allEl.textContent=extras.length?'Also detected: '+extras.join(', '):'';
 }
 function parseApiObjects(data){
- if(!Array.isArray(data))throw new Error('Unexpected API response format.');
+ if(!Array.isArray(data))throw new Error('API returned an unexpected response.');
+ const sx=canvas.width/lastShotWidth, sy=canvas.height/lastShotHeight;
  return data.map(item=>{
   const bb=item.bounding_box||item.bbox||item;
-  let x=Number(bb.x??bb.x1??0), y=Number(bb.y??bb.y1??0);
-  let w=Number(bb.width??(Number(bb.x2)-x)??0), h=Number(bb.height??(Number(bb.y2)-y)??0);
-  // Some API responses use normalized 0..1 coordinates; others use image pixels.
-  if(Math.max(Math.abs(x),Math.abs(y),Math.abs(w),Math.abs(h))<=1.01){
-   x*=canvas.width;y*=canvas.height;w*=canvas.width;h*=canvas.height;
-  } else {
-   const sx=canvas.width/lastShotWidth, sy=canvas.height/lastShotHeight;
-   x*=sx;y*=sy;w*=sx;h*=sy;
-  }
+  // API Ninjas documents pixel corners x1/y1 and x2/y2.
+  const x1=Number(bb.x1??bb.x??0), y1=Number(bb.y1??bb.y??0);
+  const x2=Number(bb.x2??(x1+Number(bb.width||0)));
+  const y2=Number(bb.y2??(y1+Number(bb.height||0)));
+  const normalized=Math.max(Math.abs(x1),Math.abs(y1),Math.abs(x2),Math.abs(y2))<=1.01;
+  const scaleX=normalized?canvas.width:sx, scaleY=normalized?canvas.height:sy;
+  const x=x1*scaleX,y=y1*scaleY,w=(x2-x1)*scaleX,h=(y2-y1)*scaleY;
   const raw=Number(item.confidence??item.score??0);
   const score=raw>1?raw/100:raw;
-  return {class:String(item.label||item.class||'object'),score,
-    bbox:[x,y,w,h]};
- }).filter(o=>o.score>=0.25);
+  return {class:String(item.label||item.class||'object'),score,bbox:[x,y,w,h]};
+ }).filter(o=>o.score>=0.25 && o.bbox[2]>0 && o.bbox[3]>0);
 }
 async function callApiNinjas(){
  if(!apiKey || apiBusy || !running || video.readyState<2)return;
@@ -209,12 +208,20 @@ async function callApiNinjas(){
   }
   const data=await response.json();
   latestObjects=parseApiObjects(data).sort((a,b)=>b.score-a.score).slice(0,8);
+  const apiStatus=document.getElementById('apiStatus');
+  apiStatus.textContent=latestObjects.length
+   ?`Object API: connected · ${latestObjects.length} detection(s)`
+   :'Object API: connected · no objects found in this frame';
   updateLabels();draw();
   setStatus('Camera on · API Ninjas + hand tracking');
  }catch(e){
   console.error(e);
+  const apiStatus=document.getElementById('apiStatus');
+  apiStatus.textContent='Object API: '+(e.message.includes('Failed to fetch')
+   ?'connection blocked (CORS/network)'
+   :e.message);
   confidenceEl.textContent=e.message.includes('Failed to fetch')
-   ?'API connection blocked by browser/network. Try again or use a small private backend proxy.'
+   ?'The browser could not reach API Ninjas. This may be a CORS/network restriction; a private backend proxy is the reliable fix.'
    :e.message;
   setStatus('Object API issue');
  }finally{apiBusy=false}
@@ -243,6 +250,7 @@ async function start(){
  try{
   apiKey=document.getElementById('apiKey').value.trim();
   if(!apiKey)throw new Error('Paste your API Ninjas key above before starting.');
+  document.getElementById('apiStatus').textContent='Object API: key entered · waiting for first result';
   if(!navigator.mediaDevices?.getUserMedia)throw new Error('Open this page using an HTTPS website in Chrome.');
   if(!handModel){
    const vision=await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
@@ -259,6 +267,7 @@ async function start(){
  }catch(e){
   console.error(e);if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;
   setStatus('Could not start');objectEl.textContent='Camera unavailable';
+  document.getElementById('apiStatus').textContent='Object API: not started';
   confidenceEl.textContent=e.name==='NotAllowedError'?'Camera permission was denied. Allow camera access for this website.':e.message;
   startBtn.disabled=false;
  }
